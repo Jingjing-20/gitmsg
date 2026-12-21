@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from gitmsg.analyzer import categorize_path
 from gitmsg.models import AnalysisResult, ChangeStatus, Classification, FileChange
 
 COMMIT_TYPES = (
@@ -44,9 +45,16 @@ _GENERIC_SCOPES = {
 }
 
 _STYLE_EXTENSIONS = {".css", ".scss", ".sass", ".less"}
-_FIX_HINTS = ("fix", "bug", "hotfix", "regression", "crash", "error", "handle")
-_PERF_HINTS = ("perf", "performance", "optim", "cache")
-_REFACTOR_HINTS = ("refactor", "rename", "simplify", "restructure")
+_FIX_HINT_RE = re.compile(
+    r"\b(?:fix|fixed|fixes|bug|bugs|hotfix|regression|crash|crashes)\b"
+)
+_PERF_HINT_RE = re.compile(
+    r"\b(?:perf|performance|optimize|optimise|optimized|optimization|cache|cached|caching)\b"
+)
+_REFACTOR_HINT_RE = re.compile(
+    r"\b(?:refactor|refactored|refactoring|rename|renamed|simplify|simplified|restructure|cleanup)\b"
+)
+_REVERT_HINT_RE = re.compile(r"\brevert(?:ed|ing)?\b")
 
 
 def _clean_scope(value: str) -> str | None:
@@ -76,7 +84,14 @@ def detect_scope(
             if cleaned:
                 candidates.append(cleaned)
                 continue
-        stem = _clean_scope(Path(file.path).stem)
+        stem_raw = Path(file.path).stem
+        for suffix in (".test", ".spec", "_test"):
+            if stem_raw.lower().endswith(suffix):
+                stem_raw = stem_raw[: -len(suffix)]
+                break
+        if stem_raw.lower().startswith("test_") and len(stem_raw) > 5:
+            stem_raw = stem_raw[5:]
+        stem = _clean_scope(stem_raw)
         if stem:
             candidates.append(stem)
 
@@ -110,11 +125,16 @@ def _score_types(analysis: AnalysisResult) -> Counter[str]:
     scores: Counter[str] = Counter()
     files = analysis.parsed.files
     categories = analysis.categories
+    added_lines = [
+        line[1:]
+        for line in analysis.parsed.raw.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
     text = " ".join(
         [
             *analysis.summaries,
             *(file.path for file in files),
-            *(signal.summary for signal in analysis.signals),
+            *added_lines,
         ]
     ).lower()
 
@@ -134,25 +154,33 @@ def _score_types(analysis: AnalysisResult) -> Counter[str]:
         elif category == "source":
             scores["feat"] += 1
 
+    has_new_source_feature = False
     for signal in analysis.signals:
-        if signal.kind == "added_function":
+        signal_category = categorize_path(signal.path) if signal.path else "source"
+        is_source = signal_category in {"source", "schema"}
+        if signal.kind == "added_function" and is_source:
             scores["feat"] += 4
+            has_new_source_feature = True
+        elif signal.kind == "modified_function":
+            scores["refactor"] += 2
         elif signal.kind == "deleted_function":
             scores["refactor"] += 2
-        elif signal.kind == "route":
+        elif signal.kind == "route" and is_source:
             scores["feat"] += 3
-        elif signal.kind == "added_class":
+            has_new_source_feature = True
+        elif signal.kind == "added_class" and is_source:
             scores["feat"] += 3
+            has_new_source_feature = True
         elif signal.kind == "error_handling":
             scores["fix"] += 2
 
-    if any(hint in text for hint in _FIX_HINTS):
+    if _FIX_HINT_RE.search(text):
         scores["fix"] += 4
-    if any(hint in text for hint in _PERF_HINTS):
+    if _PERF_HINT_RE.search(text):
         scores["perf"] += 5
-    if any(hint in text for hint in _REFACTOR_HINTS):
+    if _REFACTOR_HINT_RE.search(text):
         scores["refactor"] += 3
-    if "revert" in text:
+    if _REVERT_HINT_RE.search(text):
         scores["revert"] += 6
 
     if files and all(file.status == ChangeStatus.RENAMED for file in files):
@@ -160,12 +188,9 @@ def _score_types(analysis: AnalysisResult) -> Counter[str]:
     if files and all(file.extension in _STYLE_EXTENSIONS for file in files):
         scores["style"] += 6
 
-    added_functions = any(
-        signal.kind == "added_function" for signal in analysis.signals
-    )
     added_files = any(file.status == ChangeStatus.ADDED for file in files)
-    if not added_functions and not added_files and "source" in categories:
-        scores["refactor"] += 1
+    if not has_new_source_feature and not added_files and "source" in categories:
+        scores["refactor"] += 2
 
     return scores
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from gitmsg.diff import unquote_git_path
 from gitmsg.models import (
     AnalysisResult,
     ChangeSignal,
@@ -54,25 +55,29 @@ _ERROR_HANDLING = re.compile(
     re.IGNORECASE,
 )
 
-_DEPENDENCY_FILES = {
-    "package.json",
+_LOCK_FILES = {
     "package-lock.json",
     "yarn.lock",
     "pnpm-lock.yaml",
+    "pipfile.lock",
+    "poetry.lock",
+    "cargo.lock",
+    "go.sum",
+    "composer.lock",
+    "gemfile.lock",
+}
+
+_DEPENDENCY_FILES = {
+    "package.json",
     "requirements.txt",
     "requirements.in",
     "pipfile",
-    "pipfile.lock",
-    "poetry.lock",
     "pyproject.toml",
     "cargo.toml",
-    "cargo.lock",
     "go.mod",
-    "go.sum",
     "composer.json",
-    "composer.lock",
     "gemfile",
-    "gemfile.lock",
+    *_LOCK_FILES,
 }
 
 _BUILD_FILES = {
@@ -202,10 +207,27 @@ def analyze_file_signals(file: FileChange, raw_diff: str) -> list[ChangeSignal]:
         )
         return signals
 
+    if Path(file.path).name.lower() in _LOCK_FILES:
+        return signals
+
     lines = _iter_content_lines(raw_diff)
     added_functions = _collect_names(lines, _ADDED_FUNCTION)
     deleted_functions = _collect_names(lines, _DELETED_FUNCTION)
+    modified_set = set(added_functions) & set(deleted_functions)
+    seen_modified: set[str] = set()
     for name in added_functions:
+        if name in modified_set:
+            if name not in seen_modified:
+                seen_modified.add(name)
+                signals.append(
+                    ChangeSignal(
+                        kind="modified_function",
+                        summary=_named_change_summary("Updated", name),
+                        path=file.path,
+                        weight=2,
+                    )
+                )
+            continue
         signals.append(
             ChangeSignal(
                 kind="added_function",
@@ -215,6 +237,8 @@ def analyze_file_signals(file: FileChange, raw_diff: str) -> list[ChangeSignal]:
             )
         )
     for name in deleted_functions:
+        if name in modified_set:
+            continue
         signals.append(
             ChangeSignal(
                 kind="deleted_function",
@@ -307,6 +331,23 @@ _GENERIC_PARENTS = {
     "resources",
 }
 
+_HUNK_CONTEXT = re.compile(
+    r"^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@\s+"
+    r"(?:(?:async\s+)?def|function|class|(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?fn)\s+"
+    r"([A-Za-z_][\w]*)"
+)
+
+_CATEGORY_PRIORITY = {
+    "source": 0,
+    "schema": 1,
+    "tests": 2,
+    "build": 3,
+    "ci": 4,
+    "dependencies": 5,
+    "config": 6,
+    "docs": 7,
+}
+
 _SHORT_STEM_THRESHOLD = 6
 
 
@@ -324,14 +365,40 @@ def _descriptive_label(path: str) -> str:
     return stem
 
 
-def _file_summaries(file: FileChange, signals: list[ChangeSignal]) -> list[str]:
+def _hunk_context_summaries(raw_diff: str) -> list[str]:
+    names: list[str] = []
+    for line in raw_diff.splitlines():
+        match = _HUNK_CONTEXT.match(line)
+        if match:
+            name = match.group(1)
+            if name not in names:
+                names.append(name)
+    return [_named_change_summary("Updated", name) for name in names]
+
+
+def _file_summaries(
+    file: FileChange,
+    signals: list[ChangeSignal],
+    raw_diff: str = "",
+) -> list[str]:
     named = [
         signal.summary
         for signal in signals
-        if signal.kind in {"added_function", "deleted_function", "added_class", "route"}
+        if signal.kind
+        in {
+            "added_function",
+            "modified_function",
+            "deleted_function",
+            "added_class",
+            "route",
+        }
     ]
     if named:
         return named
+    if file.status == ChangeStatus.MODIFIED and raw_diff:
+        hunk_summaries = _hunk_context_summaries(raw_diff)
+        if hunk_summaries:
+            return hunk_summaries
     label = _descriptive_label(file.path)
     if file.status == ChangeStatus.ADDED:
         return [f"Added {label}"]
@@ -348,13 +415,17 @@ def _split_raw_diff_by_file(raw: str) -> dict[str, str]:
     chunks: dict[str, str] = {}
     current: str | None = None
     buffer: list[str] = []
-    header = re.compile(r"^diff --git a/(.+) b/(.+)$")
+    header = re.compile(r'^diff --git (?:"a/.+?"|a/.+?) ("b/.+?"|b/.+?)$')
     for line in raw.splitlines(keepends=True):
         match = header.match(line.rstrip("\n"))
         if match:
             if current is not None:
                 chunks[current] = "".join(buffer)
-            current = match.group(2)
+            b_part = match.group(1)
+            if b_part.startswith('"b/') and b_part.endswith('"'):
+                current = unquote_git_path('"' + b_part[3:])
+            else:
+                current = b_part[2:]
             buffer = [line]
         elif current is not None:
             buffer.append(line)
@@ -379,12 +450,16 @@ def analyze(parsed: ParsedDiff) -> AnalysisResult:
     summaries: list[str] = []
     categories: list[str] = []
 
-    for file in parsed.files:
-        raw = per_file_raw.get(file.path, parsed.raw)
+    prioritized_files = sorted(
+        parsed.files,
+        key=lambda f: _CATEGORY_PRIORITY.get(categorize_path(f.path), 99),
+    )
+    for file in prioritized_files:
+        raw = per_file_raw.get(file.path, "")
         file_signals = analyze_file_signals(file, raw)
         all_signals.extend(file_signals)
         categories.append(categorize_path(file.path))
-        summaries.extend(_file_summaries(file, file_signals))
+        summaries.extend(_file_summaries(file, file_signals, raw))
 
     unique_summaries = tuple(dict.fromkeys(summaries))
     unique_categories = tuple(dict.fromkeys(categories))

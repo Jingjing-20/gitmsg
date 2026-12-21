@@ -100,10 +100,7 @@ def _combine_summaries(summaries: list[str], budget: int) -> str:
         objects = [obj for _, obj in parsed]
         return _fit_listed_objects(common_verb, objects, budget)
 
-    joined = ", ".join(summaries)
-    if len(joined) <= budget:
-        return joined
-    return truncate_description(joined, budget)
+    return _fit_listed_objects("", summaries, budget)
 
 
 def _description_from_analysis(analysis: AnalysisResult, budget: int) -> str:

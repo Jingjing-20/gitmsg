@@ -113,3 +113,119 @@ def test_analyze_dependencies_and_ci() -> None:
     result = analyze(parsed)
     assert "dependencies" in result.categories
     assert "ci" in result.categories
+
+
+def test_analyze_modified_function_signature() -> None:
+    raw = """\
+diff --git a/src/billing.py b/src/billing.py
+--- a/src/billing.py
++++ b/src/billing.py
+@@ -1,2 +1,2 @@
+-def calculate_total(amount):
++def calculate_total(amount, tax=0.0):
+     return amount
+"""
+    parsed = _parsed(
+        [
+            FileChange(
+                path="src/billing.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=1,
+                deletions=1,
+                extension=".py",
+                language="Python",
+            )
+        ],
+        raw,
+    )
+    result = analyze(parsed)
+    kinds = {s.kind for s in result.signals}
+    assert "modified_function" in kinds
+    assert "added_function" not in kinds
+    assert "deleted_function" not in kinds
+    assert "Updated calculate total" in result.summaries
+
+
+def test_analyze_hunk_context_summary() -> None:
+    raw = """\
+diff --git a/src/ui.py b/src/ui.py
+--- a/src/ui.py
++++ b/src/ui.py
+@@ -10,3 +10,4 @@ def render_card():
+     title = "card"
++    subtitle = "details"
+"""
+    parsed = _parsed(
+        [
+            FileChange(
+                path="src/ui.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=1,
+                extension=".py",
+                language="Python",
+            )
+        ],
+        raw,
+    )
+    result = analyze(parsed)
+    assert result.summaries == ("Updated render card",)
+
+
+def test_analyze_missing_chunk_does_not_leak_other_file_diff() -> None:
+    raw = """\
+diff --git a/src/auth.py b/src/auth.py
+--- a/src/auth.py
++++ b/src/auth.py
+@@ -1,0 +1,2 @@
++def verify_token():
++    return True
+"""
+    parsed = _parsed(
+        [
+            FileChange(
+                path="src/auth.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=2,
+                extension=".py",
+                language="Python",
+            ),
+            FileChange(
+                path="src/empty.py",
+                status=ChangeStatus.ADDED,
+                insertions=0,
+                extension=".py",
+                language="Python",
+            ),
+        ],
+        raw,
+    )
+    result = analyze(parsed)
+    empty_signals = [s for s in result.signals if s.path == "src/empty.py"]
+    assert all(s.kind != "added_function" for s in empty_signals)
+
+
+def test_analyze_skips_lockfile_content_scanning() -> None:
+    raw = """\
+diff --git a/package-lock.json b/package-lock.json
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,0 +1,2 @@
++"auth-helper": "1.0.0",
++"try: catch": "1.0.0"
+"""
+    parsed = _parsed(
+        [
+            FileChange(
+                path="package-lock.json",
+                status=ChangeStatus.MODIFIED,
+                insertions=2,
+                extension=".json",
+                language="JSON",
+            )
+        ],
+        raw,
+    )
+    result = analyze(parsed)
+    kinds = {s.kind for s in result.signals}
+    assert "auth" not in kinds
+    assert "error_handling" not in kinds

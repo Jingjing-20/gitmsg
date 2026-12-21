@@ -135,3 +135,28 @@ def test_generate_joins_summaries_with_different_verbs() -> None:
     )
     message = generate(analysis, classification)
     assert message.full == "feat: add users, fix login"
+
+
+def test_generate_mixed_verbs_uses_and_more_when_exceeding_budget() -> None:
+    analysis = AnalysisResult(
+        parsed=ParsedDiff(
+            files=(FileChange(path="a.py", status=ChangeStatus.MODIFIED),),
+            stats=DiffStats(files_changed=1, insertions=1, deletions=0),
+        ),
+        signals=(),
+        summaries=(
+            "Added authentication",
+            "Updated configuration",
+            "Removed deprecated endpoint",
+        ),
+        categories=("source",),
+    )
+    classification = Classification(
+        change_type="feat",
+        scope="api",
+        confidence=70,
+        evidence=(),
+    )
+    message = generate(analysis, classification, max_length=60)
+    assert message.description.endswith("and more")
+    assert len(message.full) <= 60

@@ -120,3 +120,110 @@ def test_detect_scope_from_common_directory() -> None:
         FileChange(path="src/users/model.py", status=ChangeStatus.MODIFIED),
     )
     assert detect_scope(files) == "users"
+
+
+def test_classify_modified_source_defaults_to_refactor() -> None:
+    raw = """\
+diff --git a/src/billing.py b/src/billing.py
+--- a/src/billing.py
++++ b/src/billing.py
+@@ -1,2 +1,2 @@
+-def calculate_total(amount):
++def calculate_total(amount, currency="USD"):
+     return amount
+"""
+    parsed = ParsedDiff(
+        files=(
+            FileChange(
+                path="src/billing.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=1,
+                deletions=1,
+                extension=".py",
+                language="Python",
+            ),
+        ),
+        stats=DiffStats(files_changed=1, insertions=1, deletions=1),
+        raw=raw,
+    )
+    result = classify(analyze(parsed))
+    assert result.change_type == "refactor"
+
+
+def test_classify_test_functions_do_not_trigger_feat() -> None:
+    raw = """\
+diff --git a/src/auth.py b/src/auth.py
+--- a/src/auth.py
++++ b/src/auth.py
+@@ -1,2 +1,2 @@
+-def login():
++def login():
+     return fix_session()
+diff --git a/tests/test_auth.py b/tests/test_auth.py
+--- a/tests/test_auth.py
++++ b/tests/test_auth.py
+@@ -1,0 +1,6 @@
++def test_login_a():
++    pass
++def test_login_b():
++    pass
++def test_login_c():
++    pass
+"""
+    parsed = ParsedDiff(
+        files=(
+            FileChange(
+                path="src/auth.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=1,
+                deletions=1,
+                extension=".py",
+                language="Python",
+            ),
+            FileChange(
+                path="tests/test_auth.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=6,
+                extension=".py",
+                language="Python",
+            ),
+        ),
+        stats=DiffStats(files_changed=2, insertions=7, deletions=1),
+        raw=raw,
+    )
+    result = classify(analyze(parsed))
+    assert result.change_type != "feat"
+
+
+def test_classify_fix_hints_use_word_boundaries() -> None:
+    raw = """\
+diff --git a/src/strings.py b/src/strings.py
+--- a/src/strings.py
++++ b/src/strings.py
+@@ -1,0 +1,2 @@
++def add_prefix(text):
++    return text
+"""
+    parsed = ParsedDiff(
+        files=(
+            FileChange(
+                path="src/strings.py",
+                status=ChangeStatus.MODIFIED,
+                insertions=2,
+                extension=".py",
+                language="Python",
+            ),
+        ),
+        stats=DiffStats(files_changed=1, insertions=2, deletions=0),
+        raw=raw,
+    )
+    result = classify(analyze(parsed))
+    assert result.change_type == "feat"
+
+
+def test_detect_scope_aligns_source_and_test_files() -> None:
+    files = (
+        FileChange(path="src/cli.py", status=ChangeStatus.MODIFIED),
+        FileChange(path="tests/test_cli.py", status=ChangeStatus.MODIFIED),
+    )
+    assert detect_scope(files) == "cli"
